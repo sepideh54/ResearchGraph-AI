@@ -2,7 +2,11 @@
 import pymupdf
 import pytest
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
 
 from app.main import app
 from app.db.session import get_db
@@ -68,8 +72,10 @@ def test_upload_document_success(
     assert response.status_code == 201
     assert response.json()["status"] == "completed"
     assert response.json()["chunks"] == 2
+    document = db_session.query(Document).filter_by(
+        paper_id=paper.id
+    ).one()
 
-    document = db_session.query(Document).one()
     assert document.status == "completed"
 
 
@@ -111,9 +117,12 @@ def test_processing_failure_marks_document_failed(
 
     assert response.status_code == 500
 
-    document = db_session.query(Document).one()
+    document = db_session.query(Document).filter_by(
+        paper_id=paper.id
+    ).one()
     assert document.status == "failed"
     assert "Embedding service failed" in document.processing_error
+
 
 def test_retry_document_not_found(client):
     response = client.post("/papers/documents/99999/retry")
@@ -121,14 +130,15 @@ def test_retry_document_not_found(client):
     assert response.status_code == 404
 
 
+@pytest.mark.parametrize("status", ["processing", "completed"])
 def test_retry_document_rejects_non_failed_status(
-    client, db_session, paper
+    client, db_session, paper, status
 ):
     document = Document(
         paper_id=paper.id,
         filename="sample.pdf",
         file_path="sample.pdf",
-        status="completed",
+        status=status,
     )
     db_session.add(document)
     db_session.commit()
@@ -167,3 +177,97 @@ def test_retry_document_success(
     db_session.refresh(document)
     assert document.status == "completed"
     assert document.processing_error is None
+
+
+def test_retry_document_concurrent_requests(
+    test_engine, valid_pdf, tmp_path
+):
+    session_factory = sessionmaker(bind=test_engine)
+
+    pdf_path = tmp_path / "concurrent.pdf"
+    pdf_path.write_bytes(valid_pdf)
+
+    # Create independent test data
+    with session_factory() as db:
+        paper = Paper(title="Concurrency Test Paper")
+        db.add(paper)
+        db.flush()
+
+        document = Document(
+            paper_id=paper.id,
+            filename="concurrent.pdf",
+            file_path=str(pdf_path),
+            status="failed",
+        )
+        db.add(document)
+        db.commit()
+
+        document_id = document.id
+        paper_id = paper.id
+
+    started = Event()
+    release = Event()
+
+    class BlockingStoreDocumentChunks:
+        def __init__(self):
+            self.calls = 0
+
+        def execute(self, document_id, pages):
+            self.calls += 1
+            started.set()
+
+            if not release.wait(timeout=10):
+                raise TimeoutError(
+                    "Test did not release processing"
+                )
+
+            return 2
+
+    store = BlockingStoreDocumentChunks()
+
+    def override_get_db():
+        with session_factory() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_store_document_chunks] = (
+        lambda: store
+    )
+
+    try:
+        with TestClient(app) as client1, TestClient(app) as client2:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                first_request = executor.submit(
+                    client1.post,
+                    f"/papers/documents/{document_id}/retry",
+                )
+
+                assert started.wait(timeout=5), (
+                    "First request did not reach document processing"
+                )
+
+                second_response = client2.post(
+                    f"/papers/documents/{document_id}/retry"
+                )
+
+                release.set()
+                first_response = first_request.result(timeout=10)
+
+            assert first_response.status_code == 200
+            assert second_response.status_code == 409
+            assert store.calls == 1
+
+    finally:
+        release.set()
+        app.dependency_overrides.clear()
+
+        with session_factory() as db:
+            document = db.get(Document, document_id)
+            if document is not None:
+                db.delete(document)
+
+            paper = db.get(Paper, paper_id)
+            if paper is not None:
+                db.delete(paper)
+
+            db.commit()

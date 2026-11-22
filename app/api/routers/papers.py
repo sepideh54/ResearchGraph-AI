@@ -1,10 +1,9 @@
 
 from pathlib import Path
-
+from sqlalchemy import update
 import pymupdf
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
-
 from app.api.dependencies import get_store_document_chunks
 from app.db.session import get_db
 from app.models.document import Document, DocumentStatus
@@ -79,6 +78,7 @@ def delete_paper(
 
 
 @router.post("/{paper_id}/documents", status_code=201)
+
 async def upload_paper_document(
     paper_id: int,
     file: UploadFile = File(...),
@@ -170,32 +170,47 @@ async def upload_paper_document(
         "chunks": chunk_count,
     }
 
-
 @router.post("/documents/{document_id}/retry")
 def retry_document(
     document_id: int,
     db: Session = Depends(get_db),
     store_chunks: StoreDocumentChunks = Depends(get_store_document_chunks),
 ):
-    document = db.get(Document, document_id)
-
-    if document is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Document not found",
+    # Atomically claim the document for retry.
+    result = db.execute(
+        update(Document)
+        .where(
+            Document.id == document_id,
+            Document.status == DocumentStatus.FAILED,
         )
+        .values(
+            status=DocumentStatus.PROCESSING,
+            processing_error=None,
+        )
+        .returning(Document.id)
+    )
 
-    if document.status != DocumentStatus.FAILED:
+    claimed_document_id = result.scalar_one_or_none()
+    db.commit()
+
+    # Distinguish missing documents from invalid state transitions.
+    if claimed_document_id is None:
+        document = db.get(Document, document_id)
+
+        if document is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found",
+            )
+
         raise HTTPException(
             status_code=409,
             detail="Only failed documents can be retried",
         )
 
-    try:
-        document.status = DocumentStatus.PROCESSING
-        document.processing_error = None
-        db.commit()
+    document = db.get(Document, claimed_document_id)
 
+    try:
         file_path = Path(document.file_path)
 
         if not file_path.exists():
